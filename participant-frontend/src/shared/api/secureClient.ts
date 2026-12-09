@@ -38,6 +38,19 @@ const getCsrfToken = (): string | null => {
   return csrfToken || null;
 };
 
+// Logout guard (#164): the logout endpoint blacklists the refresh token
+// server-side, but the app tree stays mounted until navigation completes,
+// so a poll or in-flight request can still fire, receive a 401, and send
+// the interceptor into a refresh attempt against the just-blacklisted
+// token — which then reports the voluntary logout as a session expiry.
+// While a logout is in progress, 401s are expected: never refresh and
+// never dispatch SESSION_EXPIRED. Cleared on the next successful login.
+let isLoggingOut = false;
+
+export const setLoggingOut = (value: boolean) => {
+  isLoggingOut = value;
+};
+
 // Track if we're currently refreshing to avoid infinite loops
 let isRefreshing = false;
 let refreshSubscribers: ((success: boolean) => void)[] = [];
@@ -91,6 +104,13 @@ apiClient.interceptors.response.use(
 
     // Handle 401 - try to refresh token
     if (error.response?.status === 401 && !originalRequest._retry) {
+      // A 401 while logging out is the logout itself landing (the server
+      // has already blacklisted the refresh token and cleared cookies):
+      // reject quietly, with no refresh attempt and no expiry report (#164)
+      if (isLoggingOut) {
+        return Promise.reject(error);
+      }
+
       // A rejected refresh token is the one 401 that really means the
       // session has expired
       if (originalRequest.url?.includes('/auth/refresh')) {
@@ -136,9 +156,11 @@ apiClient.interceptors.response.use(
         isRefreshing = false;
         onRefreshComplete(false);
         
-        // Check if session expired
+        // Check if session expired. A refresh that was already in flight
+        // when logout began can fail here too; that failure is still the
+        // logout landing, not an expiry (#164)
         const refreshAxiosError = refreshError as AxiosError<{ code?: string }>;
-        if (refreshAxiosError.response?.data?.code === 'token_expired') {
+        if (!isLoggingOut && refreshAxiosError.response?.data?.code === 'token_expired') {
           dispatchSessionExpired();
         }
         
@@ -158,10 +180,15 @@ export const auth = {
       password,
       recaptcha_token: recaptchaToken,
     });
+    // A new session starts here: expiry handling is armed again (#164)
+    isLoggingOut = false;
     return response.data;
   },
 
   logout: async () => {
+    // Set the guard before the POST: the server blacklists the refresh
+    // token as part of this call (#164)
+    isLoggingOut = true;
     try {
       await apiClient.post('/auth/logout/');
     } catch {
