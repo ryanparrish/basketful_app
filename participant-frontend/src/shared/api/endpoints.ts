@@ -1,7 +1,7 @@
 /**
  * API Endpoints - Typed functions for all API calls
  */
-import { apiClient } from './secureClient';
+import { apiClient, setLoggingOut } from './secureClient';
 import type {
   ThemeConfig,
   ProgramConfig,
@@ -201,11 +201,17 @@ export const login = async (credentials: { customer_number: string; password: st
     password: credentials.password,
     recaptcha_token: credentials.recaptcha_token
   });
+  // A new session starts here: expiry handling is armed again (#164)
+  setLoggingOut(false);
   return response.data;
 };
 
 export const logout = async (_refreshToken: string) => {
-  // Use the new cookie-based logout endpoint that blacklists tokens
+  // Use the new cookie-based logout endpoint that blacklists tokens.
+  // Set the interceptor's logout guard before the POST: the blacklist
+  // lands as part of this call, and any request that 401s afterwards is
+  // the logout itself landing, not a session expiry (#164)
+  setLoggingOut(true);
   try {
     await apiClient.post('/auth/logout/');
   } catch {
